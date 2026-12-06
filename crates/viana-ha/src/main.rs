@@ -1078,6 +1078,39 @@ fn build_monitor_connect_kick(
     kick::to_xml(&env).unwrap_or_default()
 }
 
+/// Switch an established monitor session to two-way talk. Without this the
+/// base stays in listen-only monitor mode and drops our uplink audio even
+/// though it accepts the packets (its monitor SDP answers `a=sendonly`).
+///
+/// The payload is NOT from a decrypted capture: the kick channel is TLS. It
+/// was pinned down from the official app's logcat, which prints the WSS
+/// frame length of each request. Pressing "talk" sends one 327-byte frame;
+/// against the app's getState (284) / connect (753) / disconnect (290)
+/// frames, whose JSON we know, that leaves exactly the bytes of
+/// `connect`'s `deviceInfo` + `connectKind: 1` and nothing else — notably
+/// no `isSlowSpeedVideoReception` and no SDP. The base sends no JSON reply.
+fn build_connect_change_kick(kick_id: u32, base_viana_id: &str, seq_no: u32, door_no: u32) -> String {
+    let json = serde_json::json!({
+        "request": "connectChange",
+        "attr": {
+            "deviceInfo": { "deviceNo": door_no, "deviceName": "door" },
+            "connectKind": 1,
+        },
+        "seqNo": seq_no,
+        "inHouse": true,
+    })
+    .to_string();
+    let env = kick::KickEnvelope {
+        root: kick::Root::Request,
+        command: kick::Command::KickTerminal,
+        kick_id,
+        kind: 1,
+        devices: vec![base_viana_id.to_string()],
+        params: vec![kick::Param::Json(json)],
+    };
+    kick::to_xml(&env).unwrap_or_default()
+}
+
 fn build_disconnect_kick(kick_id: u32, base_viana_id: &str, seq_no: u32) -> String {
     let json = serde_json::json!({
         "request": "disconnect",
@@ -1243,8 +1276,27 @@ async fn run_monitor(
 
     let mixer_hub = media_hub.clone();
     let mixer_stop = cfg.stop.clone();
+    let start_talk = {
+        let tx = sender_tx.clone();
+        let kick_ctr = Arc::clone(&kick_id_counter);
+        let seq_ctr = Arc::clone(&seq_no_counter);
+        let base = base_viana_id.clone();
+        let door_no = cfg.door_no;
+        move || {
+            let xml = build_connect_change_kick(
+                kick_ctr.fetch_add(1, Ordering::Relaxed),
+                &base,
+                seq_ctr.fetch_add(1, Ordering::Relaxed),
+                door_no,
+            );
+            match tx.try_send(xml) {
+                Ok(()) => info!("sent connectChange (talk) kick"),
+                Err(e) => warn!("connectChange (talk) kick send failed: {e}"),
+            }
+        }
+    };
     let mixer_handle = tokio::spawn(async move {
-        run_outbound_mixer(mixer_hub, mixer_stop, cfg.smartp_no, audio_ssrc).await;
+        run_outbound_mixer(mixer_hub, mixer_stop, cfg.smartp_no, audio_ssrc, start_talk).await;
     });
 
     let recv_audio = tokio::spawn(receive_rtp_loop(
@@ -1447,8 +1499,13 @@ async fn run_outbound_mixer(
     mut stop: tokio::sync::watch::Receiver<bool>,
     smartp_no: u8,
     ssrc: u32,
+    start_talk: impl Fn(),
 ) {
     use std::time::Instant;
+    // The base has no "back to monitor" request (the app ends the call
+    // instead), so ask for talk only once per session even if talkers
+    // leave and rejoin.
+    let mut talk_requested = false;
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sender = viana_media::rtp::RtpSender::new(8, ssrc, smartp_no);
@@ -1514,6 +1571,10 @@ async fn run_outbound_mixer(
             } else {
                 if media_hub.phase() == media_hub::MonitorPhase::Preview {
                     media_hub.set_phase(media_hub::MonitorPhase::Talking);
+                }
+                if !talk_requested {
+                    talk_requested = true;
+                    start_talk();
                 }
                 let n = st.talkers.len() as f32;
                 // 1/sqrt(N) keeps perceived loudness roughly constant
@@ -1853,7 +1914,7 @@ impl<F: std::future::Future<Output = std::io::Result<()>>> NowOrNever for F {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_rtp_keepalive, config, detect_ring, extract_learned_base_viana_id, smartp_no_for_terminal};
+    use super::{build_connect_change_kick, build_disconnect_kick, build_get_state_kick, build_rtp_keepalive, config, detect_ring, extract_learned_base_viana_id, smartp_no_for_terminal};
     use viana_protocol::kick;
 
     const FIXTURE_RING_ACTIVE: &str = r#"{"request":"notifyState","attr":{"callStateArray":[{"smartPNo":1,"mainCall":{"deviceName":"door","deviceNo":1,"isRingSetting":true,"ringCounter":1}}]}}"#;
@@ -1864,6 +1925,21 @@ mod tests {
 
     /// notifyState that is not call-related. detect_ring should return None.
     const FIXTURE_NONCALL_NOTIFY: &str = r#"{"request":"notifyState","attr":{"doorState":{}}}"#;
+
+    /// The official app's logcat shows these WSS frame lengths (2-digit
+    /// seqNo): getState 284, disconnect 290, talk 327. Its envelope is a
+    /// constant 13 bytes longer than ours (kick ack: 196 vs our 183).
+    #[test]
+    fn talk_request_matches_the_official_apps_frame_length() {
+        const APP_ENVELOPE_EXTRA: usize = 13;
+        let base = "3305114193756615";
+        assert_eq!(build_get_state_kick(1, base, 10).len() + APP_ENVELOPE_EXTRA, 284);
+        assert_eq!(build_disconnect_kick(1, base, 10).len() + APP_ENVELOPE_EXTRA, 290);
+        let talk = build_connect_change_kick(1, base, 10, 1);
+        assert_eq!(talk.len() + APP_ENVELOPE_EXTRA, 327);
+        assert!(talk.contains(r#""request":"connectChange""#));
+        assert!(talk.contains(r#""connectKind":1"#));
+    }
 
     #[test]
     fn rtp_first_byte_carries_the_smartphone_number() {
