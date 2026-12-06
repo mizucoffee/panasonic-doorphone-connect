@@ -30,15 +30,20 @@
 pub struct RtpSender {
     pub payload_type: u8,
     pub ssrc: u32,
+    /// Handset's smartphone number (assigned terminal - 20), sent in the
+    /// low nibble of byte 0 where RFC 3550 puts CC. The official app does
+    /// this on every packet; no CSRC list actually follows.
+    pub smartp_no: u8,
     pub seq: u16,
     pub timestamp: u32,
 }
 
 impl RtpSender {
-    pub fn new(payload_type: u8, ssrc: u32) -> Self {
+    pub fn new(payload_type: u8, ssrc: u32, smartp_no: u8) -> Self {
         Self {
             payload_type,
             ssrc,
+            smartp_no,
             seq: 0,
             timestamp: 0,
         }
@@ -50,8 +55,8 @@ impl RtpSender {
     /// applies `viana_media::xor::unwrap_in_place(..., 12)` after.
     pub fn build(&mut self, payload: &[u8], timestamp_step: u32) -> Vec<u8> {
         let mut buf = Vec::with_capacity(12 + payload.len());
-        // V=2, P=0, X=0, CC=0 → 0x80
-        buf.push(0x80);
+        // V=2, P=0, X=0, low nibble = smartphone number
+        buf.push(0x80 | (self.smartp_no & 0x0F));
         // M=0, PT
         buf.push(self.payload_type & 0x7F);
         buf.extend_from_slice(&self.seq.to_be_bytes());

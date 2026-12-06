@@ -404,6 +404,7 @@ async fn main() -> Result<()> {
         monitor_connect_timeout: Duration::from_secs(cfg.monitor.connect_timeout_secs.max(1)),
         local_ip,
         default_door_no: args.door_no,
+        smartp_no: smartp_no_for_terminal(base_cfg.assigned_terminal),
         cfg_shared: cfg_shared.clone(),
         config_path: args.config_path.clone(),
     };
@@ -546,6 +547,9 @@ struct SessionConfig {
     monitor_connect_timeout: Duration,
     local_ip: String,
     default_door_no: u32,
+    /// Our smartphone number on the base (assigned terminal - 20). Goes in
+    /// the low nibble of byte 0 of every RTP packet we send.
+    smartp_no: u8,
     cfg_shared: Arc<tokio::sync::Mutex<config::Config>>,
     config_path: PathBuf,
 }
@@ -563,6 +567,7 @@ struct MonitorConfig {
     door_no: u32,
     duration: Duration,
     connect_timeout: Duration,
+    smartp_no: u8,
     /// Set to `true` by `stop_monitor` to wind the RTP loops down promptly.
     stop: tokio::sync::watch::Receiver<bool>,
 }
@@ -887,6 +892,7 @@ async fn connect_and_pump(
                             door_no: door,
                             duration,
                             connect_timeout: session.monitor_connect_timeout,
+                            smartp_no: session.smartp_no,
                             stop: stop_rx,
                         };
                         let tx = sender_tx.clone();
@@ -1212,6 +1218,12 @@ async fn run_monitor(
     let video_file = tokio::fs::File::create(&video_path).await?;
 
     let base_ip_addr: std::net::IpAddr = base_ip.parse().context("parse base ip")?;
+
+    // The official app picks a fresh SSRC per flow per call (audio and
+    // video differ) and the base echoes it back in its own packets. Do
+    // NOT reuse one constant for both flows.
+    let audio_ssrc: u32 = rand::random();
+    let video_ssrc: u32 = rand::random();
     let base_audio_addr = std::net::SocketAddr::new(base_ip_addr, base_audio.port);
 
     // Register outbound audio context BEFORE spawning the mixer so
@@ -1223,9 +1235,8 @@ async fn run_monitor(
             sock: audio_sock.clone(),
             base_audio_addr,
             payload_type: 8,
-            // Match the inbound-keepalive SSRC; base appears to ignore
-            // SSRC mismatches but keeping it stable is friendly.
-            ssrc: 0x8691a780,
+            // Same SSRC as the audio keepalive, like the official app.
+            ssrc: audio_ssrc,
             xor_data: audio_xor,
         }));
     }
@@ -1233,7 +1244,7 @@ async fn run_monitor(
     let mixer_hub = media_hub.clone();
     let mixer_stop = cfg.stop.clone();
     let mixer_handle = tokio::spawn(async move {
-        run_outbound_mixer(mixer_hub, mixer_stop).await;
+        run_outbound_mixer(mixer_hub, mixer_stop, cfg.smartp_no, audio_ssrc).await;
     });
 
     let recv_audio = tokio::spawn(receive_rtp_loop(
@@ -1247,6 +1258,8 @@ async fn run_monitor(
         base_ip_addr,
         base_audio.port,
         8, // PCMA
+        cfg.smartp_no,
+        audio_ssrc,
         cfg.stop.clone(),
         Some(media_hub.audio_in_tx.clone()),
         None,
@@ -1262,6 +1275,8 @@ async fn run_monitor(
         base_ip_addr,
         base_video.port,
         97, // dynamic H.264
+        cfg.smartp_no,
+        video_ssrc,
         cfg.stop.clone(),
         None,
         Some(media_hub.video_in_tx.clone()),
@@ -1313,6 +1328,8 @@ async fn receive_rtp_loop(
     base_ip: std::net::IpAddr,
     base_port: u16,
     payload_type: u8,
+    smartp_no: u8,
+    ssrc: u32,
     mut stop: tokio::sync::watch::Receiver<bool>,
     audio_pcm_tx: Option<broadcast::Sender<Arc<Vec<i16>>>>,
     video_h264_tx: Option<broadcast::Sender<Arc<Vec<u8>>>>,
@@ -1323,7 +1340,7 @@ async fn receive_rtp_loop(
     use tokio::io::AsyncWriteExt;
     let base_addr = std::net::SocketAddr::new(base_ip, base_port);
 
-    let keepalive = build_rtp_keepalive(payload_type);
+    let keepalive = build_rtp_keepalive(payload_type, smartp_no, ssrc);
 
     if let Err(e) = sock.send_to(&keepalive, base_addr).await {
         warn!(label, ?e, "initial keepalive send failed");
@@ -1366,7 +1383,7 @@ async fn receive_rtp_loop(
                 // Challenge packets identified BEFORE XOR-decrypt because the
                 // X bit lives in byte 0 (offset < 12, untouched by the XOR).
                 if viana_media::challenge::is_challenge(wire) {
-                    let response = viana_media::challenge::build_response(wire, auth_a, auth_b);
+                    let response = viana_media::challenge::build_response(wire, auth_a, auth_b, smartp_no);
                     if let Err(e) = sock.send_to(&response, base_addr).await {
                         warn!(label, ?e, "challenge response send failed");
                     }
@@ -1428,11 +1445,13 @@ async fn receive_rtp_loop(
 async fn run_outbound_mixer(
     media_hub: Arc<media_hub::MediaHub>,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    smartp_no: u8,
+    ssrc: u32,
 ) {
     use std::time::Instant;
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut sender = viana_media::rtp::RtpSender::new(8, 0x8691a780);
+    let mut sender = viana_media::rtp::RtpSender::new(8, ssrc, smartp_no);
     let idle_timeout = Duration::from_millis(media_hub::TALKER_IDLE_TIMEOUT_MS);
 
     info!("outbound mixer started");
@@ -1536,13 +1555,25 @@ async fn run_outbound_mixer(
 /// Observed keepalives look like: `41 PT 00 00 00 00
 /// 00 00 86 91 a7 80`. The fixed SSRC `8691a780` is what the legit app uses;
 /// the base appears to ignore SSRC mismatches.
-fn build_rtp_keepalive(payload_type: u8) -> [u8; 12] {
+///
+/// The low nibble of byte 0 is NOT a constant 1: it is the handset's
+/// smartphone number (a terminal-23 handset sends `43`). With the wrong
+/// number the base still answers on the audio port but stays silent on
+/// the video port.
+fn build_rtp_keepalive(payload_type: u8, smartp_no: u8, ssrc: u32) -> [u8; 12] {
+    let s = ssrc.to_be_bytes();
     [
-        0x41, payload_type,
+        0x40 | (smartp_no & 0x0F), payload_type,
         0x00, 0x00,             // seq = 0
         0x00, 0x00, 0x00, 0x00, // timestamp = 0
-        0x86, 0x91, 0xa7, 0x80, // SSRC
+        s[0], s[1], s[2], s[3],
     ]
+}
+
+/// Wi-Fi handsets occupy terminals 21-28; the base numbers them 1-8.
+/// Unknown terminal falls back to 21, matching the SIP REGISTER default.
+fn smartp_no_for_terminal(assigned_terminal: Option<u32>) -> u8 {
+    (assigned_terminal.unwrap_or(21).saturating_sub(20) & 0x0F) as u8
 }
 
 #[derive(Debug)]
@@ -1822,7 +1853,7 @@ impl<F: std::future::Future<Output = std::io::Result<()>>> NowOrNever for F {
 
 #[cfg(test)]
 mod tests {
-    use super::{config, detect_ring, extract_learned_base_viana_id};
+    use super::{build_rtp_keepalive, config, detect_ring, extract_learned_base_viana_id, smartp_no_for_terminal};
     use viana_protocol::kick;
 
     const FIXTURE_RING_ACTIVE: &str = r#"{"request":"notifyState","attr":{"callStateArray":[{"smartPNo":1,"mainCall":{"deviceName":"door","deviceNo":1,"isRingSetting":true,"ringCounter":1}}]}}"#;
@@ -1833,6 +1864,18 @@ mod tests {
 
     /// notifyState that is not call-related. detect_ring should return None.
     const FIXTURE_NONCALL_NOTIFY: &str = r#"{"request":"notifyState","attr":{"doorState":{}}}"#;
+
+    #[test]
+    fn rtp_first_byte_carries_the_smartphone_number() {
+        assert_eq!(smartp_no_for_terminal(Some(23)), 3);
+        assert_eq!(smartp_no_for_terminal(None), 1);
+        // Bytes observed from the official app on a terminal-23 handset.
+        assert_eq!(
+            build_rtp_keepalive(97, 3, 0x9b30e2b1),
+            [0x43, 0x61, 0, 0, 0, 0, 0, 0, 0x9b, 0x30, 0xe2, 0xb1]
+        );
+        assert_eq!(build_rtp_keepalive(8, 1, 0)[..2], [0x41, 0x08]);
+    }
 
     #[test]
     fn detects_active_ring() {

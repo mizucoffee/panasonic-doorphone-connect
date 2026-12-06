@@ -10,8 +10,10 @@
 //! Algorithm reverse-engineered from a paired capture
 //! (challenge then response):
 //!   - bytes 0-15: copy from challenge, except byte 0 has its low nibble set
-//!     to 1 (RTP `CC` field becomes 1 — Panasonic uses this as the
-//!     "is-response" marker)
+//!     to the handset's smartphone number (assigned terminal - 20). It is
+//!     NOT a fixed "is-response" marker: a terminal-23 handset sends 0x93,
+//!     and the base never starts video for a handset that sends the wrong
+//!     number (audio is more lenient).
 //!   - bytes 16-55: challenge[16..56] XOR repeating-8-byte (AuthA XOR AuthB)
 //!   - bytes 56-57: trailing `0x01 0x00`
 //!
@@ -34,6 +36,7 @@ pub fn build_response(
     wire_challenge: &[u8],
     auth_a: [u8; 8],
     auth_b: [u8; 8],
+    smartp_no: u8,
 ) -> Vec<u8> {
     assert_eq!(
         wire_challenge.len(),
@@ -44,8 +47,8 @@ pub fn build_response(
 
     // Bytes 0..15: copy header + ext-header.
     out.extend_from_slice(&wire_challenge[..16]);
-    // Byte 0: clear CC nibble, set to 1 (Panasonic's "is-response" marker).
-    out[0] = (out[0] & 0xF0) | 0x01;
+    // Byte 0: low nibble carries our smartphone number.
+    out[0] = (out[0] & 0xF0) | (smartp_no & 0x0F);
 
     // Bytes 16..55: challenge body XOR (AuthA XOR AuthB), 8-byte repeating.
     let key_xor: [u8; 8] = std::array::from_fn(|i| auth_a[i] ^ auth_b[i]);
@@ -100,13 +103,22 @@ mod tests {
 
     #[test]
     fn produces_captured_response_byte_for_byte() {
-        let resp = build_response(WIRE_CHALLENGE, AUTH_A, AUTH_B);
+        // The fixture was captured from a terminal-21 handset.
+        let resp = build_response(WIRE_CHALLENGE, AUTH_A, AUTH_B, 1);
         assert_eq!(resp.len(), 58);
         assert_eq!(
             resp.as_slice(),
             WIRE_RESPONSE,
             "response must match the legitimate phone's bytes"
         );
+    }
+
+    #[test]
+    fn response_carries_the_handsets_smartphone_number() {
+        // A terminal-23 handset was observed answering 0x90 with 0x93.
+        let resp = build_response(WIRE_CHALLENGE, AUTH_A, AUTH_B, 3);
+        assert_eq!(resp[0], 0x93);
+        assert_eq!(&resp[1..], &WIRE_RESPONSE[1..]);
     }
 
     #[test]
