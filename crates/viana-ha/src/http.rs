@@ -71,6 +71,9 @@ pub async fn serve(state: ApiState) -> anyhow::Result<()> {
         // muxed with PCMA audio into MPEG-TS. There's no standalone
         // audio endpoint; intercom audio is the camera's audio track.
         .route("/stream/video", get(get_stream_video))
+        // Raw inbound audio for consumers that need 20 ms granularity
+        // (the MPEG-TS audio track is AAC with 128 ms frames at 8 kHz).
+        .route("/stream/audio", get(get_stream_audio))
         // Outbound mic input + answer/hangup control.
         .route("/control/answer", post(post_control_answer))
         .route("/control/hangup", post(post_control_hangup))
@@ -811,6 +814,46 @@ async fn get_stream_video(
         .header(header::CONTENT_TYPE, "video/mp2t")
         .header(header::CACHE_CONTROL, "no-cache")
         .body(body)
+        .unwrap()
+}
+
+/// `GET /stream/audio` — inbound intercom audio as raw PCM (s16le, 8 kHz,
+/// mono), one HTTP chunk per 20 ms frame, forwarded as soon as the base's
+/// RTP packet is decoded.
+///
+/// Unlike `/stream/video` this does NOT pace on a ticker and does NOT pad
+/// gaps with silence: padding would shift real frames later and a consumer
+/// that re-packetizes for a real-time transport (HomeKit) wants the base's
+/// own cadence. It also does not start or hold a monitor session — a
+/// `/stream/video` consumer (or a ring) owns that; with no session active
+/// the body simply stays open and empty.
+async fn get_stream_audio(
+    State(state): State<ApiState>,
+) -> impl axum::response::IntoResponse {
+    use axum::body::Body;
+    use axum::http::header;
+
+    let mut rx = state.media_hub.audio_in_tx.subscribe();
+    let stream = async_stream::stream! {
+        loop {
+            match rx.recv().await {
+                Ok(samples) => {
+                    let mut b = Vec::with_capacity(samples.len() * 2);
+                    for s in samples.iter() {
+                        b.extend_from_slice(&s.to_le_bytes());
+                    }
+                    yield Ok::<_, std::io::Error>(bytes::Bytes::from(b));
+                }
+                // Slow consumer: skip what was overwritten, stay live.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    axum::response::Response::builder()
+        .header(header::CONTENT_TYPE, "audio/L16;rate=8000;channels=1")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(stream))
         .unwrap()
 }
 
